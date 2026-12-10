@@ -1,6 +1,6 @@
 # WifiAudioProjector
 
-<img src="wap_icon.png" alt="WifiAudioProjector icon" width="100" align="right">
+<img src="wap_icon-small.png" alt="WifiAudioProjector icon" width="80" align="right">
 
 Stream your Windows PC's audio over your local network to a phone, tablet, or another computer. Scan the QR code and listen in a browser, including through headphones paired with the receiving device.
 
