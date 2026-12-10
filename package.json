@@ -1,7 +1,7 @@
 {
   "name": "wifi-audio-projector",
   "private": true,
-  "version": "1.0.1",
+  "version": "1.1.0",
   "workspaces": [
     "project/apps/*",
     "project/packages/*"
@@ -10,6 +10,6 @@
     "build": "npm run build:protocol && npm run build:host",
     "build:host": "npm run build --workspace @wifi-audio-projector/host",
     "build:protocol": "npm run build --workspace @wifi-audio-projector/protocol",
-    "start:host": "npm run build && electron project/apps/host/dist/main.js"
+    "test:sender": "npm run build && node project/apps/host/test/sender-smoke.mjs"
   }
 }

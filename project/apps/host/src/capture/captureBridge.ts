@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import path from "node:path";
@@ -68,6 +68,8 @@ interface RawHelperMessage {
 export class CaptureBridge {
   private server?: Server;
   private socket?: Socket;
+  private helper?: ChildProcess;
+  private cancelStartup?: () => void;
   private stopping = false;
   private readonly listeners = new Set<CaptureStateListener>();
   private state: CaptureState = {
@@ -77,7 +79,10 @@ export class CaptureBridge {
     helperConnected: false
   };
 
-  constructor(private readonly repoRoot: string) {}
+  constructor(
+    private readonly repoRoot: string,
+    private readonly managedHelper?: { executable: string; dll?: string }
+  ) {}
 
   async start(onFrame: OnFrame): Promise<Pick<StreamSession, "sampleRate" | "channels" | "bitsPerSample" | "frameDurationMs" | "codec">> {
     this.stopping = false;
@@ -95,11 +100,15 @@ export class CaptureBridge {
 
   stop(): void {
     this.stopping = true;
+    this.cancelStartup?.();
+    this.cancelStartup = undefined;
     this.log("CaptureBridge.stop()");
     this.socket?.destroy();
     this.socket = undefined;
     this.server?.close();
     this.server = undefined;
+    this.helper?.kill();
+    this.helper = undefined;
     this.updateState({ helperConnected: false });
   }
 
@@ -136,6 +145,10 @@ export class CaptureBridge {
     return this.getState();
   }
 
+  playConnectionChime(): void {
+    this.sendCommand({ type: "play-connection-chime" });
+  }
+
   private async startTransport(onFrame: OnFrame): Promise<HelperReadyMessage> {
     const server = createServer();
     this.server = server;
@@ -168,8 +181,13 @@ export class CaptureBridge {
         clearTimeout(timeout);
         reject(error);
       };
+      this.cancelStartup = () => rejectReady(new Error("Capture startup was cancelled."));
 
       server.on("connection", (socket) => {
+        if (this.stopping || this.socket) {
+          socket.destroy();
+          return;
+        }
         this.log(`TCP connection accepted from ${socket.remoteAddress}:${socket.remotePort}`);
         socket.setNoDelay(true);
         this.socket = socket;
@@ -288,8 +306,10 @@ export class CaptureBridge {
 
         socket.on("close", () => {
           this.log("Socket close");
+          if (this.socket !== socket) return;
           this.socket = undefined;
-          this.updateState({ helperConnected: false });
+          this.updateState({ helperConnected: false, devices: [] });
+          rejectReady(new Error("The capture helper disconnected."));
         });
       });
 
@@ -299,6 +319,8 @@ export class CaptureBridge {
         reject(error instanceof Error ? error : new Error(String(error)));
       });
     });
+    // The listener can fail before startup starts waiting for the ready packet.
+    void readyPromise.catch(() => undefined);
 
     await new Promise<void>((resolve, reject) => {
       server.listen(listenPort, "127.0.0.1", () => {
@@ -307,11 +329,35 @@ export class CaptureBridge {
         resolve();
       });
       server.on("error", reject);
+      server.once("close", () => reject(new Error("The capture listener closed during startup.")));
     });
+
+    if (this.stopping) throw new Error("Capture startup was stopped.");
 
     const address = server.address();
     if (!address || typeof address === "string") {
       throw new Error("Unable to bind the helper transport port.");
+    }
+
+    if (this.managedHelper) {
+      const { executable, dll } = this.managedHelper;
+      if (dll && !existsSync(dll)) throw new Error("The Windows capture helper build is missing.");
+      const child = spawn(executable, [...(dll ? [dll] : []), "--port", String(address.port), "--frame-duration-ms", "10",
+        "--outbound-queue-capacity", "8"], {
+        cwd: this.repoRoot,
+        windowsHide: true,
+        stdio: ["ignore", "ignore", "inherit"]
+      });
+      this.helper = child;
+      const failed = (message: string) => {
+        if (this.helper !== child || this.stopping) return;
+        console.error(message);
+        this.cancelStartup?.();
+        this.socket?.destroy();
+      };
+      child.once("error", (error) => failed(`Could not launch the capture helper: ${error.message}`));
+      child.once("exit", (code) => failed(`Capture helper exited (code ${code}).`));
+      return readyPromise;
     }
 
     if (process.env.WIFI_AUDIO_HELPER_EXTERNAL === "1") {
@@ -368,6 +414,7 @@ export class CaptureBridge {
   }
 
   private resolveHelperPort(): number {
+    if (this.managedHelper) return 0;
     const raw = process.env.WIFI_AUDIO_HELPER_PORT;
     if (!raw) {
       return 0;

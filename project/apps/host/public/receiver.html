@@ -1,309 +1,104 @@
 <!doctype html>
 <html lang="en">
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <meta name="theme-color" content="#050505" />
-    <meta name="apple-mobile-web-app-capable" content="yes" />
-    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-    <title>WifiAudioProjector Receiver</title>
-    <link rel="manifest" href="/manifest.webmanifest" />
-    <style>
-      :root {
-        --bg: #050505;
-        --card: rgba(28, 28, 28, 0.92);
-        --text: #f4f6f6;
-        --muted: #989da3;
-        --green: #43b800;
-        --purple: #6a009c;
-        --border: rgba(255, 255, 255, 0.08);
-      }
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#050505">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>WiFiAudioProjector Receiver</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="stylesheet" href="/receiver.css">
+</head>
+<body>
+  <main>
+    <section class="receiver" aria-labelledby="receiver-title">
+      <div class="receiver-scroll" role="region" aria-label="Receiver information" tabindex="0">
+        <div class="receiver-content">
+          <header class="receiver-header">
+            <div>
+              <p class="app-name">WiFiAudioProjector</p>
+              <h1 id="receiver-title">Receiver</h1>
+            </div>
+            <a class="coffee-button" href="https://buymeacoffee.com/nathanarcuri" target="_blank" rel="noopener noreferrer" aria-label="Buy me a coffee" title="Buy me a coffee">
+              <span class="coffee-icon" aria-hidden="true"></span>
+            </a>
+          </header>
 
-      * { box-sizing: border-box; }
+          <div class="receiver-details">
+            <p id="state" class="sr-only" role="status">Ready in compatibility mode</p>
+            <p id="host-media-feedback" role="status"></p>
+            <section id="receiver-settings" class="settings-panel" aria-label="Receiver settings" hidden>
+              <label class="stability-option"><input id="stable" type="checkbox"> Prioritize stability</label>
+              <h2>Diagnostics</h2>
+              <div class="meta-block" id="meta-block">Loading session…</div>
+              <h2>Other ways to listen</h2>
+              <a href="/receiver">Low-latency mode</a>
+              <a href="/listen.wav">WAV link for VLC</a>
+            </section>
+            <dialog id="equalizer" aria-labelledby="eq-title">
+              <div class="dialog-title">
+                <h2 id="eq-title">Equalizer</h2>
+                <form method="dialog"><button type="submit" aria-label="Close equalizer">×</button></form>
+              </div>
+              <div class="eq-band">
+                <div class="eq-label"><label for="bass">Bass</label><output id="bass-value" for="bass">0 dB</output></div>
+                <input id="bass" type="range" min="-12" max="12" step="1" value="0">
+              </div>
+              <div class="eq-band">
+                <div class="eq-label"><label for="mid">Mid</label><output id="mid-value" for="mid">0 dB</output></div>
+                <input id="mid" type="range" min="-12" max="12" step="1" value="0">
+              </div>
+              <div class="eq-band">
+                <div class="eq-label"><label for="treble">Treble</label><output id="treble-value" for="treble">0 dB</output></div>
+                <input id="treble" type="range" min="-12" max="12" step="1" value="0">
+              </div>
+            </dialog>
+          </div>
+        </div>
+      </div>
 
-      body {
-        margin: 0;
-        min-height: 100vh;
-        font-family: "Aptos", "SF Pro Display", "Segoe UI Variable", sans-serif;
-        color: var(--text);
-        background:
-          radial-gradient(circle at top, rgba(106, 0, 156, 0.32), transparent 30%),
-          radial-gradient(circle at bottom, rgba(67, 184, 0, 0.16), transparent 28%),
-          linear-gradient(180deg, #050505 0%, #090909 100%);
-      }
-
-      main {
-        min-height: 100vh;
-        display: grid;
-        place-items: center;
-        padding: 20px;
-      }
-
-      .app-shell {
-        width: min(100%, 560px);
-        padding: 22px;
-        border-radius: 34px;
-        border: 1px solid var(--border);
-        background: linear-gradient(180deg, rgba(20, 20, 20, 0.98), rgba(8, 8, 8, 0.98));
-        box-shadow:
-          0 0 0 1px rgba(255, 255, 255, 0.02) inset,
-          0 26px 70px rgba(0, 0, 0, 0.56),
-          0 0 52px rgba(67, 184, 0, 0.12);
-      }
-
-      .topline {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 12px;
-        margin-bottom: 18px;
-      }
-
-      .brand {
-        display: flex;
-        align-items: center;
-        gap: 12px;
-      }
-
-      .brand-mark {
-        width: 44px;
-        height: 44px;
-        border-radius: 16px;
-        background: linear-gradient(135deg, var(--green), var(--purple));
-        box-shadow: 0 0 30px rgba(67, 184, 0, 0.22);
-      }
-
-      .brand-text strong {
-        display: block;
-        font-size: 1rem;
-        letter-spacing: 0.02em;
-      }
-
-      .brand-text span,
-      .meta-block,
-      .meta-block code,
-      .state-copy,
-      .eq-header span {
-        color: var(--muted);
-      }
-
-      .pill {
-        padding: 8px 12px;
-        border-radius: 999px;
-        border: 1px solid rgba(255, 255, 255, 0.08);
-        background: rgba(255, 255, 255, 0.03);
-        font-size: 0.8rem;
-        text-transform: uppercase;
-        letter-spacing: 0.12em;
-        color: var(--muted);
-      }
-
-      .pill.live {
-        color: #dfffd0;
-        border-color: rgba(67, 184, 0, 0.32);
-        background: rgba(67, 184, 0, 0.14);
-      }
-
-      h1 {
-        margin: 0;
-        font-size: clamp(2.2rem, 9vw, 3.6rem);
-        line-height: 0.96;
-        letter-spacing: -0.05em;
-      }
-
-      .controls {
-        display: grid;
-        gap: 12px;
-        margin-top: 20px;
-      }
-
-      button {
-        width: 100%;
-        border-radius: 22px;
-        border: 0;
-        font: inherit;
-        padding: 20px 22px;
-        color: #050505;
-        font-size: 1.06rem;
-        font-weight: 800;
-        letter-spacing: 0.02em;
-        background: linear-gradient(135deg, #62ff00 0%, #43b800 52%, #6a009c 100%);
-        box-shadow: 0 16px 36px rgba(67, 184, 0, 0.22);
-      }
-
-      button.stop {
-        color: #fff7fb;
-        background: linear-gradient(135deg, #b10c49 0%, #6a009c 100%);
-        box-shadow: 0 16px 36px rgba(106, 0, 156, 0.26);
-      }
-
-      button:disabled,
-      input:disabled {
-        opacity: 0.65;
-      }
-
-      .state-row {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 12px;
-        margin-top: 14px;
-      }
-
-      .state-copy {
-        font-size: 0.98rem;
-        text-align: right;
-      }
-
-      .card {
-        margin-top: 18px;
-        padding: 16px;
-        border-radius: 22px;
-        border: 1px solid rgba(255, 255, 255, 0.06);
-        background: var(--card);
-      }
-
-      .eq-grid {
-        display: grid;
-        gap: 14px;
-      }
-
-      .eq-band {
-        display: grid;
-        gap: 8px;
-      }
-
-      .eq-header {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 12px;
-        font-size: 0.96rem;
-      }
-
-      .eq-header strong {
-        color: var(--text);
-        font-size: 0.9rem;
-      }
-
-      .eq-slider {
-        width: 100%;
-        accent-color: #62ff00;
-      }
-
-      audio {
-        width: 100%;
-        margin-top: 18px;
-        filter: saturate(0.85) hue-rotate(-12deg);
-      }
-
-      .meta-block {
-        padding: 14px 16px;
-        border-radius: 18px;
-        border: 1px solid rgba(255, 255, 255, 0.05);
-        background: rgba(255, 255, 255, 0.03);
-        font-size: 0.82rem;
-        line-height: 1.55;
-        white-space: pre-line;
-      }
-
-      .meta-block code {
-        font-family: "Cascadia Code", "Consolas", monospace;
-        word-break: break-word;
-      }
-
-      .debug-panel {
-        margin-top: 18px;
-        border-radius: 18px;
-        border: 1px solid rgba(255, 255, 255, 0.05);
-        background: rgba(255, 255, 255, 0.03);
-        overflow: hidden;
-      }
-
-      .debug-toggle {
-        cursor: pointer;
-        list-style: none;
-        padding: 14px 16px;
-        color: var(--muted);
-        font-size: 0.88rem;
-        letter-spacing: 0.04em;
-        user-select: none;
-      }
-
-      .debug-toggle::-webkit-details-marker {
-        display: none;
-      }
-
-      .debug-toggle::after {
-        content: ">";
-        float: right;
-        color: var(--muted);
-        transition: transform 140ms ease;
-      }
-
-      .debug-panel[open] .debug-toggle::after {
-        transform: rotate(90deg);
-      }
-
-      .debug-panel .meta-block {
-        margin-top: 0;
-        border: 0;
-        border-top: 1px solid rgba(255, 255, 255, 0.05);
-        border-radius: 0;
-        background: transparent;
-      }
-    </style>
-  </head>
-  <body>
-    <main>
-      <section class="app-shell">
-        <div class="topline">
-          <div class="brand">
-            <div class="brand-mark"></div>
-            <div class="brand-text">
-              <strong>WifiAudioProjector</strong>
-              <span>Receiver</span>
+      <div class="receiver-dock">
+        <div class="receiver-tools">
+          <button id="open-settings" class="settings-button" type="button" aria-label="Settings" aria-controls="receiver-settings" aria-expanded="false" title="Settings">
+            <span class="settings-icon" aria-hidden="true"></span>
+          </button>
+          <canvas id="spectrum" width="300" height="44" role="img" aria-label="Live audio spectrum"></canvas>
+        </div>
+        <section class="now-playing" id="now-playing" aria-label="Now playing on the PC" hidden>
+          <div class="now-playing-track" id="now-playing-track" hidden>
+            <img id="now-playing-artwork" alt="" width="48" height="48" hidden>
+            <div class="now-playing-copy">
+              <p id="now-playing-source" hidden></p>
+              <p id="now-playing-title"></p>
             </div>
           </div>
-          <div class="pill" id="badge">Standby</div>
-        </div>
-
-        <h1>Receiver</h1>
-
-        <div class="controls">
-          <button id="toggle">Play Stream</button>
-        </div>
-
-        <div class="state-row">
-          <div class="state-copy" id="state">Idle</div>
-        </div>
-
-        <div class="card">
-          <div class="eq-grid">
-            <label class="eq-band" for="bass">
-              <span class="eq-header"><span>Bass</span><strong id="bass-value">0 dB</strong></span>
-              <input class="eq-slider" id="bass" type="range" min="-12" max="12" step="1" value="0" />
-            </label>
-            <label class="eq-band" for="mid">
-              <span class="eq-header"><span>Mid</span><strong id="mid-value">0 dB</strong></span>
-              <input class="eq-slider" id="mid" type="range" min="-12" max="12" step="1" value="0" />
-            </label>
-            <label class="eq-band" for="treble">
-              <span class="eq-header"><span>Treble</span><strong id="treble-value">0 dB</strong></span>
-              <input class="eq-slider" id="treble" type="range" min="-12" max="12" step="1" value="0" />
-            </label>
+          <div class="now-playing-timeline" id="now-playing-timeline" hidden>
+            <span id="now-playing-position"></span>
+            <progress id="now-playing-progress" aria-label="PC playback progress"></progress>
+            <span id="now-playing-duration"></span>
           </div>
-        </div>
+          <div id="media-source-dots" class="media-source-dots" role="group" aria-label="Control source" hidden></div>
+        </section>
+        <footer class="control-dock" aria-label="Playback controls">
+          <div class="actions">
+            <button id="toggle" class="power-button" type="button" aria-label="Receiver power" aria-pressed="false" title="Turn receiver on">
+              <span class="power-icon" aria-hidden="true"></span>
+            </button>
+            <button id="host-media-toggle" class="action primary-action" type="button" aria-label="Play active PC media" title="Play active PC media">
+              <span class="media-icon" aria-hidden="true"></span><span id="host-media-label">Play active PC media</span>
+            </button>
+            <button id="open-eq" class="action" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="equalizer">
+              <span class="eq-icon" aria-hidden="true"></span> Equalizer
+            </button>
+          </div>
+        </footer>
+      </div>
 
-        <audio id="audio" autoplay playsinline controls></audio>
+      <audio id="audio" autoplay playsinline hidden></audio>
+    </section>
+  </main>
 
-                <details class="debug-panel">
-          <summary class="debug-toggle">Debug</summary>
-          <div class="meta-block" id="meta-block">Loading session...</div>
-        </details>
-      </section>
-    </main>
-    <script type="module" src="/receiver.js"></script>
-  </body>
+  <script type="module" src="/receiver.js"></script>
+</body>
 </html>
-

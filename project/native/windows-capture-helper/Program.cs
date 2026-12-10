@@ -10,6 +10,14 @@ using NAudio.CoreAudioApi;
 using NAudio.CoreAudioApi.Interfaces;
 using NAudio.Wave;
 
+#if WAP_PORTABLE
+if (args.Length == 0)
+{
+    await PortableLauncher.RunAsync();
+    return;
+}
+#endif
+
 var options = CaptureOptions.Parse(args);
 HelperLog.Info($"Starting helper for port {options.Port}");
 using var tcpClient = await ConnectWithRetryAsync(options.Port, TimeSpan.FromSeconds(60));
@@ -149,6 +157,9 @@ Task commandLoop = Task.Run(async () =>
             {
                 case SetSelectionHostCommand setSelection:
                     captureCoordinator.UpdateSelection(setSelection.Selection);
+                    break;
+                case PlayConnectionChimeHostCommand:
+                    await captureCoordinator.PlayConnectionChimeAsync(stopCancellation.Token);
                     break;
             }
         }
@@ -318,6 +329,58 @@ internal sealed class CaptureCoordinator : IDisposable
 
         HelperLog.Info($"Capture selection updated to {selection.Mode.ToProtocolValue()}{(selection.DeviceId is null ? string.Empty : $" [{selection.DeviceId}]")}");
         Refresh("selection-changed");
+    }
+
+    public async Task PlayConnectionChimeAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var device = GetChimeDevice();
+            if (device is null)
+            {
+                return;
+            }
+
+            using var wave = typeof(CaptureCoordinator).Assembly.GetManifestResourceStream("WiFiAudioProjector.receiver-connected.wav")
+                ?? throw new InvalidOperationException("Connection chime resource is missing.");
+            using var reader = new WaveFileReader(wave);
+            using var output = new WasapiOut(device, AudioClientShareMode.Shared, true, 30);
+            var completion = new TaskCompletionSource<StoppedEventArgs>(TaskCreationOptions.RunContinuationsAsynchronously);
+            output.PlaybackStopped += (_, args) => completion.TrySetResult(args);
+            output.Init(reader);
+            output.Play();
+            var stopped = await completion.Task.WaitAsync(TimeSpan.FromSeconds(2), cancellationToken);
+            if (stopped.Exception is not null)
+            {
+                throw stopped.Exception;
+            }
+
+            HelperLog.Info("Played receiver connection chime.");
+        }
+        catch (Exception ex)
+        {
+            HelperLog.Info($"Could not play receiver connection chime: {ex}");
+        }
+    }
+
+    private MMDevice? GetChimeDevice()
+    {
+        lock (_sync)
+        {
+            if (_disposed || _captures.Count == 0)
+            {
+                return null;
+            }
+
+            var id = _captures.Keys.First();
+            if (_captures.Count > 1)
+            {
+                var defaultDevice = EnumerateDevices().FirstOrDefault(device => device.IsDefault && _captures.ContainsKey(device.Id));
+                id = defaultDevice?.Id ?? id;
+            }
+
+            return _enumerator.GetDevice(id);
+        }
     }
 
     public void Dispose()
@@ -778,6 +841,9 @@ internal sealed class HostCommand
         var type = typeElement.GetString()?.Trim().ToLowerInvariant();
         switch (type)
         {
+            case "play-connection-chime":
+                command = new PlayConnectionChimeHostCommand();
+                return true;
             case "set-selection":
                 if (!TryGetProperty(root, "mode", out var modeElement) || modeElement.ValueKind != JsonValueKind.String)
                 {
@@ -830,6 +896,7 @@ internal sealed class HostCommand
 internal interface IHostCommand;
 
 internal sealed record SetSelectionHostCommand(CaptureSelection Selection) : IHostCommand;
+internal sealed record PlayConnectionChimeHostCommand : IHostCommand;
 
 internal sealed record CaptureOptions(int Port, int FrameDurationMs, int OutboundQueueCapacity)
 {

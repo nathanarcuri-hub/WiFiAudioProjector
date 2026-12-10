@@ -1,11 +1,15 @@
-﻿const stateEl = document.getElementById('state');
+import { attachAudioSpectrum, newListenerId, playDisconnectChime, registerReceiverMediaSession, renderReceiverPower, resumeReceiverAudio, updateHostMediaToken } from './receiver-controls.js';
+
+const stateEl = document.getElementById('state');
 const sessionEl = document.getElementById('session');
 const endpointEl = document.getElementById('endpoint');
 const toggleButton = document.getElementById('toggle');
 const audioEl = document.getElementById('audio');
-const badgeEl = document.getElementById('badge');
 const noteEl = document.getElementById('note');
 const metaBlockEl = document.getElementById('meta-block');
+const diagnostics = document.getElementById('receiver-settings');
+const compatibility = document.getElementById('compatibility');
+const stability = document.getElementById('stable');
 const bassSliderEl = document.getElementById('bass');
 const midSliderEl = document.getElementById('mid');
 const trebleSliderEl = document.getElementById('treble');
@@ -23,6 +27,7 @@ const telemetry = createTelemetry();
 let sessionInfo;
 let peerConnection;
 let audioContext;
+let detachSpectrum;
 let mediaElementSource;
 let preampNode;
 let bassFilter;
@@ -31,15 +36,34 @@ let trebleFilter;
 let statsTimer;
 let wakeLock;
 let playing = false;
+let wasConnected = false;
+let attempt;
+let retryUsed = false;
+let listenerId;
+let connectionTimer;
+let disconnectTimer;
 
 endpointEl.textContent = offerUrl;
 audioEl.autoplay = true;
 audioEl.playsInline = true;
-audioEl.controls = true;
+try {
+  stability.checked = localStorage.getItem('wifi-audio-projector:stability') === 'true';
+} catch {
+  // Storage can be disabled.
+}
+stability.addEventListener('change', () => {
+  try {
+    localStorage.setItem('wifi-audio-projector:stability', String(stability.checked));
+  } catch {
+    // The setting still applies to this page.
+  }
+  if (peerConnection) tuneReceiver(peerConnection.getReceivers()[0]);
+});
+diagnostics.addEventListener('toggle', startStatsPolling);
 
 updateEqUi();
 updateTelemetryUi();
-setButtonState(false);
+renderReceiverPower(toggleButton, false);
 
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
@@ -57,23 +81,24 @@ toggleButton.addEventListener('click', async () => {
     return;
   }
 
+  retryUsed = false;
+  compatibility.hidden = true;
   await startPlayback();
 });
 
 document.addEventListener('visibilitychange', () => {
+  startStatsPolling();
   if (!document.hidden && playing) {
     void requestWakeLock();
     if (audioContext?.state === 'suspended') {
       void audioContext.resume();
     }
-    if (audioEl.paused) {
-      void audioEl.play().catch(() => undefined);
-    }
+    void resumeReceiverAudio(audioEl);
   }
 });
 
 window.addEventListener('beforeunload', () => {
-  void stopPlayback({ preserveUi: true });
+  void stopPlayback({ preserveUi: true, quiet: true });
 });
 
 function createTelemetry() {
@@ -211,27 +236,23 @@ function updateEqBand(band, value) {
   applyEqSettings();
 }
 
-async function loadSession() {
+async function loadSession(signal) {
   if (sessionInfo) {
     return sessionInfo;
   }
 
-  const response = await fetch('/session');
+  const response = await fetch('/session', { signal });
+  if (!response.ok) throw new Error('Waiting for the host');
   sessionInfo = await response.json();
+  updateHostMediaToken(sessionInfo);
   sessionEl.textContent = `${sessionInfo.codec.toUpperCase()} / ${sessionInfo.sampleRate} Hz / ${sessionInfo.channels} channels / ${sessionInfo.bitsPerSample}-bit / ${sessionInfo.frameDurationMs} ms frames`;
   updateTelemetryUi();
   return sessionInfo;
 }
 
-function setState(text) {
+function setState(text, showMessage = false) {
   stateEl.textContent = text;
-}
-
-function setButtonState(isPlaying) {
-  toggleButton.textContent = isPlaying ? 'Stop Stream' : 'Play Stream';
-  toggleButton.classList.toggle('stop', isPlaying);
-  badgeEl.textContent = isPlaying ? 'Live' : 'Standby';
-  badgeEl.classList.toggle('live', isPlaying);
+  stateEl.classList.toggle('sr-only', !showMessage);
 }
 
 async function ensureAudioGraph() {
@@ -297,27 +318,33 @@ function tuneOpusSdp(sdp) {
   }
 
   if (/a=maxptime:/m.test(sdp)) {
-    sdp = sdp.replace(/a=maxptime:\d+/m, 'a=maxptime:10');
+    sdp = sdp.replace(/a=maxptime:\d+/m, 'a=maxptime:20');
   } else {
-    sdp = sdp.replace(/(a=ptime:10\r\n)/, '$1a=maxptime:10\r\n');
+    sdp = sdp.replace(/(a=ptime:10\r\n)/, '$1a=maxptime:20\r\n');
   }
 
   return sdp;
 }
 
-function waitForIceGatheringComplete(connection) {
+function waitForIceGatheringComplete(connection, signal) {
   if (connection.iceGatheringState === 'complete') {
     return Promise.resolve();
   }
 
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
+    const abort = () => {
+      connection.removeEventListener('icegatheringstatechange', handleChange);
+      reject(signal.reason);
+    };
     const handleChange = () => {
       if (connection.iceGatheringState === 'complete') {
         connection.removeEventListener('icegatheringstatechange', handleChange);
+        signal.removeEventListener('abort', abort);
         resolve();
       }
     };
-
+    if (signal.aborted) { abort(); return; }
+    signal.addEventListener('abort', abort, { once: true });
     connection.addEventListener('icegatheringstatechange', handleChange);
   });
 }
@@ -422,6 +449,7 @@ async function pollStats() {
 
 function startStatsPolling() {
   stopStatsPolling();
+  if (!playing || diagnostics.hidden || document.hidden) return;
   statsTimer = window.setInterval(() => {
     void pollStats();
   }, 1000);
@@ -466,166 +494,159 @@ async function releaseWakeLock() {
 }
 
 function applyMediaSession() {
-  if (!('mediaSession' in navigator)) {
+  registerReceiverMediaSession({
+    audio: audioEl,
+    album: 'WebRTC',
+    isActive: () => playing,
+    start: startPlayback,
+    stop: stopPlayback
+  });
+}
+
+function tuneReceiver(receiver) {
+  if (!receiver) return;
+  const delay = stability.checked ? 80 : 20;
+  try {
+    if ('jitterBufferTarget' in receiver) receiver.jitterBufferTarget = delay;
+    if ('playoutDelayHint' in receiver) receiver.playoutDelayHint = delay / 1000;
+  } catch {
+    // Playback can continue when the browser ignores buffering hints.
+  }
+}
+
+function clearConnection() {
+  detachSpectrum?.();
+  detachSpectrum = undefined;
+  const pending = attempt;
+  attempt = undefined;
+  pending?.abort();
+  clearTimeout(connectionTimer);
+  connectionTimer = undefined;
+  clearTimeout(disconnectTimer);
+  disconnectTimer = undefined;
+  const connection = peerConnection;
+  peerConnection = undefined;
+  connection?.close();
+  audioEl.pause();
+  audioEl.srcObject = null;
+  stopStatsPolling();
+}
+
+function failAttempt(current, message) {
+  if (current !== attempt || !playing) return;
+  clearConnection();
+  if (!retryUsed) {
+    retryUsed = true;
+    void startPlayback(true);
     return;
   }
-
-  try {
-    navigator.mediaSession.metadata = new MediaMetadata({
-      title: 'WifiAudioProjector',
-      artist: 'Receiver',
-      album: 'WebRTC'
-    });
-    navigator.mediaSession.playbackState = playing ? 'playing' : 'paused';
-    navigator.mediaSession.setActionHandler('play', () => {
-      if (!playing) {
-        void startPlayback();
-      }
-    });
-    navigator.mediaSession.setActionHandler('pause', () => {
-      void stopPlayback();
-    });
-    navigator.mediaSession.setActionHandler('stop', () => {
-      void stopPlayback();
-    });
-  } catch {
-    // Ignore media session failures.
-  }
+  void stopPlayback({ preserveUi: true });
+  setState(message, true);
+  compatibility.hidden = false;
 }
 
-function handleConnectionStateChange(connection) {
-  telemetry.connectionState = connection.connectionState || 'unknown';
-  telemetry.iceConnectionState = connection.iceConnectionState || 'unknown';
-
-  switch (connection.connectionState) {
-    case 'connecting':
-      setState('Connecting...');
-      noteEl.textContent = 'Negotiating the low-latency audio path.';
-      break;
-    case 'connected':
-      setState('Connected');
-      noteEl.textContent = 'You are hearing the live WebRTC path.';
-      break;
-    case 'failed':
-      setState('Connection failed');
-      noteEl.textContent = 'The direct audio path failed to hold.';
-      break;
-    case 'disconnected':
-      setState('Disconnected');
-      noteEl.textContent = 'The stream disconnected.';
-      break;
-    case 'closed':
-      if (!playing) {
-        noteEl.textContent = 'Tap play to reconnect to the direct low-latency audio path.';
-      }
-      break;
-    default:
-      break;
+function handleConnectionStateChange(connection, current) {
+  if (current !== attempt) return;
+  telemetry.connectionState = connection.connectionState;
+  telemetry.iceConnectionState = connection.iceConnectionState;
+  const states = [connection.connectionState, connection.iceConnectionState];
+  if (states.includes('failed')) {
+    failAttempt(current, 'The low-latency connection failed.');
+  } else if (states.includes('disconnected')) {
+    setState('Reconnecting…');
+    disconnectTimer ??= setTimeout(() => failAttempt(current, 'The stream disconnected.'), 3000);
+  } else if (connection.connectionState === 'connected') {
+    wasConnected = true;
+    clearTimeout(disconnectTimer);
+    disconnectTimer = undefined;
+    if (connectionTimer === undefined) setState('Playing');
   }
-
   updateTelemetryUi();
 }
 
-async function startPlayback() {
-  toggleButton.disabled = true;
+async function startPlayback(retry = false) {
+  if (!retry) listenerId = newListenerId();
+  playing = true;
+  renderReceiverPower(toggleButton, true);
+  const current = new AbortController();
+  attempt = current;
+  connectionTimer = setTimeout(() => failAttempt(current, 'Waiting for the host. Try again or use compatibility mode.'), 12000);
   resetTelemetry();
+  setState(retry ? 'Retrying connection…' : 'Connecting…');
   updateTelemetryUi();
-  setState('Negotiating low-latency path...');
-  noteEl.textContent = 'Preparing the direct path from your PC to this receiver.';
-
   try {
-    await loadSession();
     await ensureAudioGraph();
+    if (attempt !== current) return;
     await audioContext.resume();
-    await requestWakeLock();
-
-    const connection = new RTCPeerConnection({
-      bundlePolicy: 'max-bundle',
-      rtcpMuxPolicy: 'require'
-    });
+    if (attempt !== current) return;
+    await loadSession(current.signal);
+    if (attempt !== current) return;
+    const connection = new RTCPeerConnection({ bundlePolicy: 'max-bundle', rtcpMuxPolicy: 'require' });
     peerConnection = connection;
-
     const transceiver = connection.addTransceiver('audio', { direction: 'recvonly' });
-    if ('jitterBufferTarget' in transceiver.receiver) {
-      try {
-        transceiver.receiver.jitterBufferTarget = 20;
-      } catch {
-        // Safari may ignore this hint.
-      }
-    }
-    if ('playoutDelayHint' in transceiver.receiver) {
-      try {
-        transceiver.receiver.playoutDelayHint = 0.02;
-      } catch {
-        // Ignore unsupported playout delay hints.
-      }
-    }
+    tuneReceiver(transceiver.receiver);
 
     connection.ontrack = async (event) => {
-      const [stream] = event.streams;
-      audioEl.srcObject = stream;
-      attachMediaElementSource();
-      await audioEl.play().catch(() => undefined);
+      if (attempt !== current) return;
+      audioEl.srcObject = event.streams[0] ?? new MediaStream([event.track]);
+      try {
+        attachMediaElementSource();
+        detachSpectrum?.();
+        detachSpectrum = attachAudioSpectrum(audioContext.createMediaStreamSource(audioEl.srcObject));
+        await audioEl.play();
+      } catch (error) {
+        if (attempt !== current) return;
+        if (error?.name === 'NotAllowedError') {
+          void stopPlayback({ preserveUi: true });
+          setState('Turn on receiver power to allow audio.', true);
+        } else {
+          failAttempt(current, 'The browser could not start audio.');
+        }
+        return;
+      }
+      if (attempt !== current) return;
+      clearTimeout(connectionTimer);
+      connectionTimer = undefined;
       setState('Playing');
-      noteEl.textContent = 'You are hearing the live WebRTC path.';
-      void pollStats();
+      applyMediaSession();
+      startStatsPolling();
+      void requestWakeLock();
     };
-
-    connection.onconnectionstatechange = () => {
-      handleConnectionStateChange(connection);
-    };
-
-    connection.oniceconnectionstatechange = () => {
-      handleConnectionStateChange(connection);
-    };
-
+    connection.onconnectionstatechange = () => handleConnectionStateChange(connection, current);
+    connection.oniceconnectionstatechange = () => handleConnectionStateChange(connection, current);
     const offer = await connection.createOffer({ offerToReceiveAudio: true });
     offer.sdp = tuneOpusSdp(offer.sdp);
     await connection.setLocalDescription(offer);
-    await waitForIceGatheringComplete(connection);
-
-    const response = await fetch(offerUrl, {
+    await waitForIceGatheringComplete(connection, current.signal);
+    const endpoint = new URL(offerUrl);
+    endpoint.searchParams.set('listenerId', listenerId);
+    const response = await fetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(connection.localDescription)
+      body: JSON.stringify(connection.localDescription),
+      signal: current.signal
     });
-
     if (!response.ok) {
-      const error = await response.json().catch(() => ({ error: 'Negotiation failed' }));
-      throw new Error(error.error ?? 'Negotiation failed');
+      const error = await response.json().catch(() => ({}));
+      throw new Error(error.error || 'Low-latency negotiation failed.');
     }
-
     const answer = await response.json();
     answer.sdp = tuneOpusSdp(answer.sdp);
     await connection.setRemoteDescription(answer);
-    playing = true;
-    setButtonState(true);
-    applyMediaSession();
-    startStatsPolling();
-    setState('Connecting...');
-    noteEl.textContent = 'Waiting for the transport to come up.';
-    updateTelemetryUi();
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'Unable to start low-latency stream';
-    await stopPlayback({ preserveUi: true });
-    setState(`Error: ${message}`);
-    noteEl.textContent = 'The direct path did not come up cleanly.';
-    updateTelemetryUi();
-  } finally {
-    toggleButton.disabled = false;
+    failAttempt(current, error instanceof Error ? error.message : 'Unable to start low-latency audio.');
   }
 }
 
 async function stopPlayback(options = {}) {
-  const { preserveUi = false } = options;
+  const { preserveUi = false, quiet = false } = options;
+  const shouldChime = wasConnected && !quiet;
 
   playing = false;
-  stopStatsPolling();
-  peerConnection?.close();
-  peerConnection = undefined;
-  audioEl.pause();
-  audioEl.srcObject = null;
-  setButtonState(false);
+  wasConnected = false;
+  clearConnection();
+  if (shouldChime) playDisconnectChime(audioContext);
+  renderReceiverPower(toggleButton, false);
 
   if (!preserveUi) {
     setState('Stopped');

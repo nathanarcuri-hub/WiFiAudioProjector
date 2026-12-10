@@ -1,5 +1,6 @@
 import express from "express";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 import { createServer, type Server as HttpServer, type ServerResponse } from "node:http";
 import { createServer as createNetServer } from "node:net";
 import { WebSocketServer, type WebSocket } from "ws";
@@ -11,13 +12,18 @@ import {
   type HostStatusMessage,
   type StreamSession
 } from "@wifi-audio-projector/protocol";
-import type { HostRuntimeStatus } from "../types.js";
+import type { HostMediaCommand, HostMediaStatus, HostPlaybackState, HostRuntimeStatus } from "../types.js";
 import { getLanAddresses } from "./networkInfo.js";
 
 export interface AudioStreamServerOptions {
   publicDir: string;
   port?: number;
   session?: StreamSession;
+  mediaControlHandler?: MediaControlHandler;
+  mediaStatusHandler?: (source?: string) => Promise<HostMediaStatus | undefined>;
+  mediaControlEnabled?: () => boolean;
+  onReceiverConnected?: ReceiverConnectedHandler;
+  onReceiverCountChanged?: () => void;
 }
 
 type WebRtcOffer = {
@@ -25,7 +31,15 @@ type WebRtcOffer = {
   sdp: string;
 };
 
-type WebRtcAnswerHandler = (offer: WebRtcOffer, profileId?: string) => Promise<WebRtcOffer>;
+type ReceiverConnectedHandler = (isConnected: () => boolean) => void;
+type WebRtcAnswerHandler = (
+  offer: WebRtcOffer, profileId?: string, onConnected?: ReceiverConnectedHandler
+) => Promise<WebRtcOffer>;
+type MediaControlHandler = (action: HostMediaCommand, source?: string) => HostPlaybackState | void | Promise<HostPlaybackState | void>;
+
+function isMediaSource(value: unknown): value is string | undefined {
+  return value === undefined || (typeof value === "string" && /^[a-f0-9]{32}$/.test(value));
+}
 
 export class AudioStreamServer {
   private readonly app = express();
@@ -33,12 +47,33 @@ export class AudioStreamServer {
   private readonly wsServer: WebSocketServer;
   private readonly clients = new Set<WebSocket>();
   private readonly wavClients = new Set<ServerResponse>();
+  private readonly notifiedListeners = new Set<string>();
   private session: StreamSession;
   private status: HostRuntimeStatus;
+  private projectionEnabled = true;
   private webRtcAnswerHandler?: WebRtcAnswerHandler;
+  private readonly controlToken = randomUUID();
+  private readonly mediaControlHandler?: MediaControlHandler;
+  private readonly mediaControlEnabled: () => boolean;
+  private readonly onReceiverCountChanged?: () => void;
 
   constructor(options: AudioStreamServerOptions) {
     this.session = options.session ?? DEFAULT_SESSION;
+    this.mediaControlHandler = options.mediaControlHandler;
+    this.onReceiverCountChanged = options.onReceiverCountChanged;
+    this.mediaControlEnabled = options.mediaControlEnabled ?? (() => Boolean(this.mediaControlHandler));
+    const receiverConnected = (listenerId: unknown): ReceiverConnectedHandler | undefined => {
+      if (!options.onReceiverConnected || typeof listenerId !== "string" || !/^[a-f0-9]{32}$/.test(listenerId)) return;
+      return (isConnected) => {
+        if (!this.projectionEnabled || this.notifiedListeners.has(listenerId)) return;
+        this.notifiedListeners.add(listenerId);
+        if (this.notifiedListeners.size > 512) {
+          const oldest = this.notifiedListeners.values().next().value;
+          if (oldest !== undefined) this.notifiedListeners.delete(oldest);
+        }
+        options.onReceiverConnected?.(isConnected);
+      };
+    };
     this.status = {
       streaming: false,
       connectedClients: 0,
@@ -55,7 +90,71 @@ export class AudioStreamServer {
     });
 
     this.app.get('/session', (_request, response) => {
-      response.json(this.session);
+      const mediaControls = this.mediaControlEnabled();
+      response.setHeader('Cache-Control', 'no-store');
+      response.json({
+        ...this.session,
+        capabilities: {
+          mediaControls
+        },
+        controlToken: mediaControls ? this.controlToken : undefined
+      });
+    });
+
+    const authorizeMedia: express.RequestHandler = (request, response, next) => {
+      if (!this.mediaControlHandler || !this.mediaControlEnabled()) {
+        response.status(503).json({ error: 'Host media controls are not available.' });
+        return;
+      }
+
+      const token = request.get('x-wifi-audio-projector-token') ?? '';
+      if (token !== this.controlToken) {
+        response.status(403).json({ error: 'Host media control token was rejected.' });
+        return;
+      }
+      next();
+    };
+
+    this.app.get('/media/status', authorizeMedia, async (request, response) => {
+      response.setHeader('Cache-Control', 'no-store');
+      const source = request.query.source;
+      if (!isMediaSource(source)) {
+        response.status(400).json({ error: 'Unknown PC media source.' });
+        return;
+      }
+      try {
+        const status: Partial<HostMediaStatus> | undefined = options.mediaStatusHandler
+          ? await options.mediaStatusHandler(source)
+          : { playbackState: await this.mediaControlHandler?.("status", source) || undefined };
+        if (status?.nowPlaying?.artworkId && request.query.artwork === status.nowPlaying.artworkId) {
+          response.json({ ...status, nowPlaying: { ...status.nowPlaying, artwork: undefined } });
+        } else {
+          response.json(status ?? {});
+        }
+      } catch {
+        response.json({ playbackState: "unknown" });
+      }
+    });
+
+    this.app.post('/media/play-pause', authorizeMedia, async (request, response) => {
+      const action = request.body?.action ?? "play-pause";
+      if (action !== "play-pause" && action !== "play" && action !== "pause") {
+        response.status(400).json({ error: 'Unknown host media action.' });
+        return;
+      }
+      const source: unknown = request.body?.source;
+      if (!isMediaSource(source)) {
+        response.status(400).json({ error: 'Unknown PC media source.' });
+        return;
+      }
+      try {
+        const playbackState = await this.mediaControlHandler?.(action, source);
+        response.json({ ok: true, playbackState });
+      } catch (error) {
+        response.status(500).json({
+          error: error instanceof Error ? error.message : 'Host media control failed.'
+        });
+      }
     });
 
     this.app.get('/receiver', (_request, response) => {
@@ -71,6 +170,10 @@ export class AudioStreamServer {
     });
 
     this.app.get('/listen.wav', (_request, response) => {
+      if (!this.projectionEnabled) {
+        response.status(503).json({ error: 'Projection is off.' });
+        return;
+      }
       response.status(200);
       response.setHeader('Content-Type', 'audio/wav');
       response.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
@@ -95,6 +198,10 @@ export class AudioStreamServer {
     });
 
     this.app.post('/webrtc/offer', async (request, response) => {
+      if (!this.projectionEnabled) {
+        response.status(503).json({ error: 'Projection is off.' });
+        return;
+      }
       if (!this.webRtcAnswerHandler) {
         response.status(503).json({ error: 'Low-latency sender is not ready yet.' });
         return;
@@ -108,7 +215,9 @@ export class AudioStreamServer {
         }
 
         const profileId = typeof request.query.profile === 'string' ? request.query.profile : undefined;
-        const answer = await this.webRtcAnswerHandler({ type: body.type, sdp: body.sdp }, profileId);
+        const answer = await this.webRtcAnswerHandler(
+          { type: body.type, sdp: body.sdp }, profileId, receiverConnected(request.query.listenerId)
+        );
         response.json(answer);
       } catch (error) {
         response.status(500).json({ error: error instanceof Error ? error.message : 'WebRTC negotiation failed.' });
@@ -121,11 +230,19 @@ export class AudioStreamServer {
       path: '/stream'
     });
 
-    this.wsServer.on('connection', (socket) => {
+    this.wsServer.on('connection', (socket, request) => {
+      if (!this.projectionEnabled) {
+        socket.close(4001, 'Projection is off.');
+        return;
+      }
       this.clients.add(socket);
       this.updateStatus();
       this.sendHello(socket);
       this.sendStatus(socket);
+      if (options.onReceiverConnected) {
+        const query = new URLSearchParams(request.url?.split('?', 2)[1]);
+        receiverConnected(query.get('listenerId'))?.(() => socket.readyState === socket.OPEN);
+      }
 
       socket.on('close', () => {
         this.clients.delete(socket);
@@ -159,6 +276,12 @@ export class AudioStreamServer {
     return this.status;
   }
 
+  refreshAddresses(): string[] {
+    const addresses = getLanAddresses();
+    this.status = { ...this.status, addresses };
+    return addresses;
+  }
+
   updateSession(session: StreamSession): void {
     this.session = session;
     this.status = {
@@ -168,6 +291,7 @@ export class AudioStreamServer {
   }
 
   setStreaming(streaming: boolean): void {
+    if (this.status.streaming === streaming) return;
     this.status = {
       ...this.status,
       streaming
@@ -179,15 +303,24 @@ export class AudioStreamServer {
     this.webRtcAnswerHandler = handler;
   }
 
+  setProjectionEnabled(enabled: boolean): void {
+    this.projectionEnabled = enabled;
+    if (!enabled) {
+      this.setStreaming(false);
+      this.closeReceivers(true);
+    }
+  }
+
   broadcastFrame(frame: AudioFrame): void {
     if (this.clients.size === 0 && this.wavClients.size === 0) {
       return;
     }
 
-    const payload = encodeAudioFrame(frame);
+    const payload = this.clients.size > 0 ? encodeAudioFrame(frame) : undefined;
+    const maxQueuedBytes = frame.payload.length * Math.ceil(500 / this.session.frameDurationMs);
 
     for (const client of this.clients) {
-      if (client.readyState === client.OPEN) {
+      if (payload && client.readyState === client.OPEN && client.bufferedAmount <= maxQueuedBytes) {
         client.send(payload, { binary: true });
       }
     }
@@ -199,6 +332,10 @@ export class AudioStreamServer {
       }
 
       try {
+        if (response.writableLength > maxQueuedBytes) {
+          response.destroy();
+          continue;
+        }
         response.write(frame.payload);
       } catch {
         this.wavClients.delete(response);
@@ -208,12 +345,23 @@ export class AudioStreamServer {
   }
 
   close(): void {
+    this.closeReceivers();
+    this.wsServer.close();
+    this.server.close();
+    this.server.closeAllConnections();
+  }
+
+  private closeReceivers(projectionTurnedOff = false): void {
     for (const response of this.wavClients) {
       response.end();
     }
     this.wavClients.clear();
-    this.wsServer.close();
-    this.server.close();
+    for (const client of this.clients) {
+      if (projectionTurnedOff) client.close(4001, 'Projection is off.');
+      else client.terminate();
+    }
+    this.clients.clear();
+    this.updateStatus();
   }
 
   private sendHello(socket: WebSocket): void {
@@ -251,11 +399,13 @@ export class AudioStreamServer {
   }
 
   private updateStatus(): void {
+    const countChanged = this.status.connectedClients !== this.clientCount;
     this.status = {
       ...this.status,
       connectedClients: this.clientCount
     };
     this.broadcastStatus();
+    if (countChanged) this.onReceiverCountChanged?.();
   }
 
   private get clientCount(): number {

@@ -2,11 +2,26 @@
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFramework>net8.0-windows</TargetFramework>
+    <Version>1.1.0</Version>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <UseWindowsForms>false</UseWindowsForms>
   </PropertyGroup>
+  <PropertyGroup Condition="'$(PortablePayload)' != ''">
+    <OutputType>WinExe</OutputType>
+    <UseWindowsForms>true</UseWindowsForms>
+    <AssemblyName>WiFiAudioProjector</AssemblyName>
+    <DefineConstants>$(DefineConstants);WAP_PORTABLE</DefineConstants>
+    <ApplicationIcon>Assets/projector.ico</ApplicationIcon>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(PortablePayload)' != ''">
+    <EmbeddedResource Include="$(PortablePayload)" LogicalName="WiFiAudioProjector.payload.zip" />
+    <EmbeddedResource Include="Assets/projector.ico" LogicalName="WiFiAudioProjector.projector.ico" />
+    <EmbeddedResource Include="../../apps/host/public/coffee-cup.png" LogicalName="WiFiAudioProjector.coffee-cup.png" />
+    <EmbeddedResource Include="../../apps/host/public/settings-gear.png" LogicalName="WiFiAudioProjector.settings-gear.png" />
+  </ItemGroup>
   <ItemGroup>
+    <EmbeddedResource Include="Assets/receiver-connected.wav" LogicalName="WiFiAudioProjector.receiver-connected.wav" />
     <PackageReference Include="NAudio" Version="2.2.1" />
   </ItemGroup>
 </Project>

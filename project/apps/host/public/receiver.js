@@ -1,8 +1,11 @@
-﻿const stateEl = document.getElementById('state');
+import { attachAudioSpectrum, newListenerId, playDisconnectChime, registerReceiverMediaSession, renderReceiverPower, resumeReceiverAudio, updateHostMediaToken } from './receiver-controls.js';
+
+const stateEl = document.getElementById('state');
 const toggleButton = document.getElementById('toggle');
-const badgeEl = document.getElementById('badge');
 const audioEl = document.getElementById('audio');
 const metaBlockEl = document.getElementById('meta-block');
+const diagnostics = document.getElementById('receiver-settings');
+const stability = document.getElementById('stable');
 const bassSliderEl = document.getElementById('bass');
 const midSliderEl = document.getElementById('mid');
 const trebleSliderEl = document.getElementById('treble');
@@ -23,6 +26,7 @@ const mode = {
     startBufferMs: 40,
     resumeBufferMs: 28,
     reconnectDelayMs: 500,
+    reconnectTimeoutMs: 12000,
     processorFrames: 1024,
     rateAdjustWindowMs: 2500,
     maxRateAdjust: 0.0045,
@@ -46,15 +50,18 @@ const eq = loadEqSettings();
 
 let audioContext;
 let mediaDestination;
+let detachSpectrum;
 let processor;
 let preampNode;
 let bassFilter;
 let midFilter;
 let trebleFilter;
 let socket;
+let listenerId;
 let sessionInfo;
 let wakeLock;
 let reconnectTimer;
+let reconnectDeadline;
 let started = false;
 let channels = 2;
 let sourceSampleRate = 48000;
@@ -73,13 +80,26 @@ let holdSamples = new Float32Array(channels);
 let holdDecay = 0;
 let buffering = true;
 let hasPlayedAudio = false;
-let telemetryInterval = window.setInterval(updateTelemetryUi, 2000);
+let telemetryInterval;
 
 updateEqUi();
 updateTelemetryUi();
-setPlayingUi(false);
+renderReceiverPower(toggleButton, false);
 
-audioEl.controls = true;
+try {
+  stability.checked = localStorage.getItem('wifi-audio-projector:stability') === 'true';
+} catch {
+  // Storage can be disabled.
+}
+stability.addEventListener('change', () => {
+  try {
+    localStorage.setItem('wifi-audio-projector:stability', String(stability.checked));
+  } catch {
+    // The setting still applies to this page.
+  }
+});
+diagnostics.addEventListener('toggle', syncDiagnostics);
+document.addEventListener('visibilitychange', syncDiagnostics);
 audioEl.autoplay = true;
 audioEl.playsInline = true;
 
@@ -108,15 +128,13 @@ document.addEventListener('visibilitychange', () => {
     if (audioContext?.state === 'suspended') {
       void audioContext.resume();
     }
-    if (audioEl.paused) {
-      void audioEl.play().catch(() => undefined);
-    }
+    void resumeReceiverAudio(audioEl);
   }
 });
 
 window.addEventListener('beforeunload', () => {
   window.clearInterval(telemetryInterval);
-  void stopPlayback({ preserveUi: true });
+  void stopPlayback({ preserveUi: true, quiet: true });
 });
 
 loadSession().catch(() => {
@@ -306,19 +324,14 @@ async function loadSession() {
 
   const response = await fetch('/session');
   sessionInfo = await response.json();
+  updateHostMediaToken(sessionInfo);
   updateTelemetryUi();
   return sessionInfo;
 }
 
-function setState(text) {
+function setState(text, showMessage = false) {
   stateEl.textContent = text;
-}
-
-function setPlayingUi(isPlaying) {
-  toggleButton.textContent = isPlaying ? 'Stop Stream' : 'Play Stream';
-  toggleButton.classList.toggle('stop', isPlaying);
-  badgeEl.textContent = isPlaying ? 'Live' : 'Standby';
-  badgeEl.classList.toggle('live', isPlaying);
+  stateEl.classList.toggle('sr-only', !showMessage);
 }
 
 function framesToMs(frameCount) {
@@ -334,7 +347,7 @@ function bufferedFramesFor(milliseconds) {
 }
 
 function effectiveBufferMs(baseMs) {
-  return baseMs + adaptiveBuffer.boostMs;
+  return baseMs + adaptiveBuffer.boostMs + (stability.checked ? 48 : 0);
 }
 
 function resetAdaptiveBuffer() {
@@ -580,7 +593,7 @@ async function ensureAudioGraph() {
   preampNode.connect(bassFilter);
   bassFilter.connect(midFilter);
   midFilter.connect(trebleFilter);
-  trebleFilter.connect(mediaDestination);
+  detachSpectrum = attachAudioSpectrum(trebleFilter, mediaDestination);
   applyEqSettings();
 
   processor = audioContext.createScriptProcessor(mode.ws.processorFrames, 0, channels);
@@ -728,11 +741,17 @@ function connectStream(initialConnect) {
     let opened = false;
     let settled = false;
 
-    socket = new WebSocket(mode.endpoint());
-    socket.binaryType = 'arraybuffer';
+    const endpoint = new URL(mode.endpoint());
+    endpoint.searchParams.set('listenerId', listenerId);
+    const connection = new WebSocket(endpoint);
+    socket = connection;
+    connection.binaryType = 'arraybuffer';
 
-    socket.addEventListener('open', () => {
+    connection.addEventListener('open', () => {
+      if (socket !== connection) return;
       opened = true;
+      window.clearTimeout(reconnectDeadline);
+      reconnectDeadline = undefined;
       telemetry.openEvents += 1;
       setState('Connected');
       if (!settled) {
@@ -741,7 +760,8 @@ function connectStream(initialConnect) {
       }
     });
 
-    socket.addEventListener('message', (event) => {
+    connection.addEventListener('message', (event) => {
+      if (socket !== connection) return;
       if (typeof event.data === 'string') {
         const message = JSON.parse(event.data);
         handleStatusMessage(message);
@@ -752,13 +772,24 @@ function connectStream(initialConnect) {
       handleBinaryMessage(event.data);
     });
 
-    socket.addEventListener('close', () => {
+    connection.addEventListener('close', (event) => {
+      if (socket !== connection) return;
       socket = undefined;
+      if (event.code === 4001) {
+        const message = 'Projection is off. Turn receiver power on when the host is ready.';
+        if (!settled) {
+          settled = true;
+          reject(new Error(message));
+        } else {
+          void stopPlayback({ preserveUi: true });
+          setState(message, true);
+        }
+        return;
+      }
 
-      if (!opened && initialConnect && !settled) {
+      if (!opened && !settled) {
         settled = true;
         reject(new Error('The receiver stream closed before it connected.'));
-        return;
       }
 
       if (!started) {
@@ -766,10 +797,15 @@ function connectStream(initialConnect) {
       }
 
       setState('Reconnecting...');
+      reconnectDeadline ??= window.setTimeout(() => {
+        void stopPlayback({ preserveUi: true });
+        setState('The stream disconnected. Turn receiver power on to reconnect.', true);
+      }, mode.ws.reconnectTimeoutMs);
       scheduleReconnect();
     });
 
-    socket.addEventListener('error', () => {
+    connection.addEventListener('error', () => {
+      if (socket !== connection) return;
       telemetry.socketErrors += 1;
       if (initialConnect && !opened && !settled) {
         settled = true;
@@ -809,31 +845,13 @@ async function releaseWakeLock() {
 }
 
 function applyMediaSession() {
-  if (!('mediaSession' in navigator)) {
-    return;
-  }
-
-  try {
-    navigator.mediaSession.metadata = new MediaMetadata({
-      title: 'WifiAudioProjector',
-      artist: 'Receiver',
-      album: mode.label
-    });
-    navigator.mediaSession.playbackState = started ? 'playing' : 'paused';
-    navigator.mediaSession.setActionHandler('play', () => {
-      if (!started) {
-        void startPlayback();
-      }
-    });
-    navigator.mediaSession.setActionHandler('pause', () => {
-      void stopPlayback();
-    });
-    navigator.mediaSession.setActionHandler('stop', () => {
-      void stopPlayback();
-    });
-  } catch {
-    // Ignore media session failures.
-  }
+  registerReceiverMediaSession({
+    audio: audioEl,
+    album: mode.label,
+    isActive: () => started,
+    start: startPlayback,
+    stop: stopPlayback
+  });
 }
 
 function formatLatencyValue(seconds) {
@@ -900,14 +918,24 @@ function formatMetaBlock() {
 }
 
 function updateTelemetryUi() {
-  if (!metaBlockEl) {
+  if (diagnostics.hidden || document.hidden) {
     return;
   }
 
   metaBlockEl.textContent = formatMetaBlock();
 }
 
+function syncDiagnostics() {
+  clearInterval(telemetryInterval);
+  telemetryInterval = undefined;
+  if (started && !diagnostics.hidden && !document.hidden) {
+    updateTelemetryUi();
+    telemetryInterval = window.setInterval(updateTelemetryUi, 2000);
+  }
+}
+
 async function startPlayback() {
+  listenerId = newListenerId();
   toggleButton.disabled = true;
   setState(`Starting ${mode.label}...`);
   resetTelemetryCounters();
@@ -918,17 +946,18 @@ async function startPlayback() {
     await loadSession();
     await ensureAudioGraph();
     await audioContext.resume();
-    await audioEl.play().catch(() => undefined);
+    await audioEl.play();
     await requestWakeLock();
     await connectStream(true);
     started = true;
-    setPlayingUi(true);
+    syncDiagnostics();
+    renderReceiverPower(toggleButton, true);
     applyMediaSession();
     updateTelemetryUi();
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Unable to start audio';
     await stopPlayback({ preserveUi: true });
-    setState(`Error: ${message}`);
+    setState(error?.name === 'NotAllowedError' ? 'Turn on receiver power to allow audio.' : message, true);
     updateTelemetryUi();
   } finally {
     toggleButton.disabled = false;
@@ -936,18 +965,25 @@ async function startPlayback() {
 }
 
 async function stopPlayback(options = {}) {
-  const { preserveUi = false } = options;
+  const { preserveUi = false, quiet = false } = options;
+  const shouldChime = started && !quiet;
+  const context = audioContext;
   started = false;
+  syncDiagnostics();
 
   if (reconnectTimer) {
     window.clearTimeout(reconnectTimer);
     reconnectTimer = undefined;
   }
+  window.clearTimeout(reconnectDeadline);
+  reconnectDeadline = undefined;
 
   socket?.close();
   socket = undefined;
   clearQueue();
-  setPlayingUi(false);
+  renderReceiverPower(toggleButton, false);
+  detachSpectrum?.();
+  detachSpectrum = undefined;
 
   if (!preserveUi) {
     setState('Stopped');
@@ -979,10 +1015,6 @@ async function stopPlayback(options = {}) {
     trebleFilter = undefined;
   }
 
-  const closeContext = audioContext?.state !== 'closed'
-    ? audioContext.close().catch(() => undefined)
-    : Promise.resolve();
-
   audioContext = undefined;
   mediaDestination = undefined;
   estimatedSourceSampleRate = sourceSampleRate;
@@ -991,6 +1023,11 @@ async function stopPlayback(options = {}) {
   lastSourceTimestampSequence = null;
   audioEl.pause();
   audioEl.srcObject = null;
+  const cueDuration = shouldChime ? playDisconnectChime(context) : undefined;
+  const closeContext = Promise.resolve().then(async () => {
+    if (cueDuration) await new Promise(resolve => window.setTimeout(resolve, cueDuration * 1000 + 100));
+    if (context && context.state !== 'closed') await context.close().catch(() => undefined);
+  });
   await releaseWakeLock();
 
   if ('mediaSession' in navigator) {
